@@ -84,7 +84,8 @@ internal static class Native
         uint flags, int dx, int dy, uint data, UIntPtr extra);
 
     [DllImport("user32.dll")]
-    public static extern int GetWindowLong(IntPtr window, int index);
+    public static extern int GetWindowLong(
+        IntPtr window, int index);
 
     [DllImport("user32.dll")]
     public static extern int SetWindowLong(
@@ -115,7 +116,7 @@ internal static class Native
 }
 
 /*
-    These offsets are client-profile values, not universal constants.
+    These are client-profile values, not permanent universal offsets.
     Roblox updates can require updated profiles.
 */
 internal static class Offsets
@@ -511,10 +512,14 @@ internal sealed class Roblox : IDisposable
         if (!Memory.PointerOkay(primitive))
             return false;
 
+        float x = 0;
+        float y = 0;
+        float z = 0;
+
         bool okay =
-            Memory.R(primitive + Offsets.Position, out float x) &&
-            Memory.R(primitive + Offsets.Position + 4, out float y) &&
-            Memory.R(primitive + Offsets.Position + 8, out float z);
+            Memory.R(primitive + Offsets.Position, out x) &&
+            Memory.R(primitive + Offsets.Position + 4, out y) &&
+            Memory.R(primitive + Offsets.Position + 8, out z);
 
         if (!okay ||
             !Finite(x) ||
@@ -570,8 +575,13 @@ internal sealed class Roblox : IDisposable
         if (depth < 0.05f)
             return false;
 
-        float focal = height /
-            (2.0f * MathF.Tan(fov * MathF.PI / 360.0f));
+        float tangent = MathF.Tan(
+            fov * MathF.PI / 360.0f);
+
+        if (tangent <= 0.001f)
+            return false;
+
+        float focal = height / (2.0f * tangent);
 
         float x = Vector3.Dot(relative, right);
         float y = Vector3.Dot(relative, up);
@@ -652,25 +662,31 @@ internal sealed class Roblox : IDisposable
             return frame;
         }
 
+        float cx = 0;
+        float cy = 0;
+        float cz = 0;
+
         bool cameraRead =
             Memory.R(
                 camera + Offsets.CameraPosition,
-                out float cx) &&
+                out cx) &&
             Memory.R(
                 camera + Offsets.CameraPosition + 4,
-                out float cy) &&
+                out cy) &&
             Memory.R(
                 camera + Offsets.CameraPosition + 8,
-                out float cz);
+                out cz);
 
         if (!cameraRead)
             return frame;
 
         var cameraPosition = new Vector3(cx, cy, cz);
 
+        float fov;
+
         if (!Memory.R(
             camera + Offsets.CameraFov,
-            out float fov) ||
+            out fov) ||
             fov < 10 ||
             fov > 170)
             fov = 70;
@@ -1058,17 +1074,17 @@ internal sealed class MainForm : Form
     private Thread worker;
 
     private volatile bool running;
-    private bool aimEnabled = true;
-    private bool espEnabled = true;
-    private bool teamCheck = true;
+    private volatile bool aimEnabled = true;
+    private volatile bool espEnabled = true;
+    private volatile bool teamCheck = true;
 
     private bool f1Down;
     private bool f2Down;
     private bool f3Down;
 
-    private int fovValue = 150;
-    private int smoothingValue = 6;
-    private int distanceValue = 650;
+    private volatile int fovValue = 150;
+    private volatile int smoothingValue = 6;
+    private volatile int distanceValue = 650;
 
     public MainForm()
     {
@@ -1078,487 +1094,256 @@ internal sealed class MainForm : Form
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(18, 20, 26);
+    } || MathF.Abs(cz) > 1e7f)
+                return frame;
+
+            var cameraPosition = new Vector3(cx, cy, cz);
+            float fov = Memory.R(camera + Offsets.CameraFov, out float f) && f > 10 && f <= 160 ? f : 70f;
+            var localTeam = Memory.Ptr(localPlayer + Offsets.Team);
+            var center = new Vector2(width * 0.5f, height * 0.5f);
+            float best = float.MaxValue;
+            string localName = Memory.Name(localPlayer);
+
+            foreach (var player in Memory.Children(players).Take(48))
+            {
+                try
+                {
+                    if (player == localPlayer) continue;
+                    string name = Memory.Name(player);
+                    if (name.Length == 0 || (!string.IsNullOrEmpty(localName) && name == localName)) continue;
+
+                    if (teamCheck && localTeam != 0 && Memory.Ptr(player + Offsets.Team) == localTeam) continue;
+                    ulong character = CharacterOf(player, name);
+                    if (character == 0) continue;
+
+                    ulong head = FindChild(character, "Head", null);
+                    if (head == 0) head = FindChild(character, "Head", "");
+                    if (head == 0) head = FindNamed(character, "Head");
+                    ulong h = FindNamed(character, "Humanoid");
+                    ulong root = FindNamed(character, "HumanoidRootPart");
+                    if (root == 0) root = FindNamed(character, "Torso");
+                    if (head == 0 || root == 0) continue;
+
+                    if (!PositionOf(head, out var hp) || !PositionOf(root, out var rp)) continue;
+                    float playerDistance = Vector3.Distance(cameraPosition, rp);
+                    if (playerDistance > maxDistance) continue;
+
+                    float health = 100, maxHealth = 100;
+                    if (h != 0) { Memory.R(h + Offsets.Health, out health); Memory.R(h + Offsets.MaxHealth, out maxHealth); }
+                    if (!IsFinite(health) || health <= 0) continue;
+                    if (!IsFinite(maxHealth) || maxHealth <= 0) maxHealth = 100;
+
+                    if (!Project(hp, mat, cam, fov, width, height, out var screen)) continue;
+                    float aimDistance = Vector2.Distance(screen, center);
+                    if (aimDistance < best) { best = aimDistance; aimPoint = screen; TargetName = name; }
+
+                    if (!esp) continue;
+                    if (!Project(hp + new Vector3(0, .7f, 0), mat, cam, fov, width, height, out var top)) continue;
+                    if (!Project(rp - new Vector3(0, 2.8f, 0), mat, cam, fov, width, height, out var bottom)) continue;
+                    float bh = MathF.Abs(bottom.Y - top.Y);
+                    if (bh < 12 || bh > height * 2) continue;
+                    float bw = Math.Clamp(bh * .52f, 12, 180);
+                    output.Enemies.Add(new EnemyBox
+                    {
+                        Bounds = new RectangleF(top.X - bw / 2, MathF.Min(top.Y, bottom.Y), bw, bh),
+                        Name = name,
+                        HealthFraction = Math.Clamp(health / maxHealth, 0, 1),
+                        Distance = playerDistance
+                    });
+                }
+                catch { }
+            }
+
+            output.Valid = true;
+        }
+        catch (Exception ex) { LastError = ex.Message; }
+        return output;
+    }
+
+    public void Dispose()
+    {
+        Memory.Dispose();
+        try { Game?.Dispose(); } catch { }
+    }
+}
+
+internal sealed class OverlayForm : Form
+{
+    private FrameData frame;
+    private float fov;
+
+    public OverlayForm()
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        BackColor = Color.FromArgb(1, 1, 1);
+        TransparencyKey = BackColor;
+        TopMost = true;
+        DoubleBuffered = true;
+        Width = 100; Height = 100;
+    }
+
+    protected override bool ShowWithoutActivation => true;
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var p = base.CreateParams;
+            p.ExStyle |= 0x20 | 0x80 | 0x80000 | 0x08000000;
+            return p;
+        }
+    }
+
+    public void RenderFrame(FrameData value, float fovPixels)
+    {
+        frame = value;
+        fov = fovPixels;
+        if (value == null || value.Window.IsEmpty) { Hide(); return; }
+        if (Bounds != value.Window) Bounds = value.Window;
+        if (!Visible) Show();
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.Clear(BackColor);
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        if (frame == null || !frame.Valid) return;
+
+        using var black = new Pen(Color.Black, 3);
+        using var green = new Pen(Color.FromArgb(110, 255, 150), 1.5f);
+        using var selected = new Pen(Color.FromArgb(255, 220, 85), 2);
+        using var text = new Font("Segoe UI", 9, FontStyle.Bold);
+        using var white = new SolidBrush(Color.White);
+
+        foreach (var enemy in frame.Enemies)
+        {
+            var r = enemy.Bounds;
+            var pen = enemy.Target ? selected : green;
+            e.Graphics.DrawRectangle(black, r.X, r.Y, r.Width, r.Height);
+            e.Graphics.DrawRectangle(pen, r.X, r.Y, r.Width, r.Height);
+            var size = e.Graphics.MeasureString(enemy.Name, text);
+            e.Graphics.DrawString(enemy.Name, text, white, r.X + (r.Width - size.Width) / 2, r.Y - size.Height - 2);
+            e.Graphics.DrawString($"{enemy.HealthFraction * 100:0}%  {enemy.Distance:0}m", text, white, r.X, r.Bottom + 2);
+            float health = Math.Clamp(enemy.HealthFraction, 0, 1);
+            e.Graphics.FillRectangle(Brushes.DarkRed, r.X - 5, r.Y, 2, r.Height);
+            using var hb = new SolidBrush(Color.FromArgb((int)(255 * (1-health)), (int)(220 * health), 70));
+            e.Graphics.FillRectangle(hb, r.X - 5, r.Bottom - r.Height * health, 2, r.Height * health);
+        }
+
+        if (fov > 0)
+        {
+            using var circle = new Pen(Color.FromArgb(150, 255, 255, 255), 1);
+            e.Graphics.DrawEllipse(circle, Width / 2f - fov, Height / 2f - fov, fov * 2, fov * 2);
+        }
+    }
+}
+
+internal sealed class MainForm : Form
+{
+    private readonly Button action = new();
+    private readonly Label status = new();
+    private readonly CheckBox aim = new();
+    private readonly CheckBox esp = new();
+    private readonly CheckBox teams = new();
+    private readonly NumericUpDown fov = new();
+    private readonly NumericUpDown smoothing = new();
+    private readonly NumericUpDown distance = new();
+    private readonly TextBox log = new();
+    private OverlayForm overlay;
+    private RobloxGame game;
+    private Thread worker;
+    private volatile bool running = false;
+    private bool aimEnabled = true, espEnabled = true, teamsEnabled = true;
+    private bool f1, f2, f3;
+
+    public MainForm()
+    {
+        Text = "HypershotLite - Clean Build";
+        ClientSize = new Size(570, 520);
+        FormBorderStyle = FormBorderStyle.FixedSingle;
+        MaximizeBox = false;
+        BackColor = Color.FromArgb(18, 20, 26);
         ForeColor = Color.White;
+        StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 10);
 
-        title.Text = "HYPERSHOT LITE";
-        title.Font = new Font("Segoe UI Semibold", 22);
-        title.ForeColor = Color.FromArgb(112, 255, 166);
-        title.SetBounds(28, 22, 500, 45);
+        var title = new Label { Text = "HYPERSHOT LITE", Font = new Font("Segoe UI Semibold", 22), ForeColor = Color.FromArgb(110,255,165), AutoSize = true };
+        title.SetBounds(28, 20, 450, 45);
+        status.SetBounds(30, 90, 510, 40);
+        status.Text = "Join Hypershot, then click LOAD.";
 
-        subtitle.Text =
-            "External aim assist + ESP  |  Windows x64";
-
-        subtitle.ForeColor = Color.Silver;
-        subtitle.SetBounds(31, 70, 500, 25);
-
-        status.Text =
-            "Ready - join Hypershot, then click Load";
-
-        status.SetBounds(31, 108, 510, 28);
-
+        action.SetBounds(30, 140, 510, 42);
         action.Text = "LOAD";
-        action.Font = new Font("Segoe UI Semibold", 11);
-        action.BackColor = Color.FromArgb(46, 160, 97);
-        action.ForeColor = Color.White;
+        action.BackColor = Color.FromArgb(45, 155, 95);
         action.FlatStyle = FlatStyle.Flat;
-        action.FlatAppearance.BorderSize = 0;
-        action.SetBounds(31, 145, 508, 42);
-        action.Click += (_, _) => Toggle();
+        action.Click += (_, _) => { if (running) Unload(); else LoadCheat(); };
 
-        aim.Text = "Aim assist (hold right mouse)";
-        aim.SetBounds(33, 205, 300, 26);
-        aim.Checked = true;
-        aim.CheckedChanged += (_, _) =>
-            aimEnabled = aim.Checked;
+        aim.SetBounds(32, 210, 330, 24); aim.Text = "Aim assist (hold right mouse)"; aim.Checked = true;
+        esp.SetBounds(32, 242, 300, 24); esp.Text = "Enemy ESP"; esp.Checked = true;
+        teams.SetBounds(32, 274, 300, 24); teams.Text = "Team check"; teams.Checked = true;
+        aim.CheckedChanged += (_, _) => aimEnabled = aim.Checked;
+        esp.CheckedChanged += (_, _) => espEnabled = esp.Checked;
+        teams.CheckedChanged += (_, _) => teamsEnabled = teams.Checked;
 
-        esp.Text = "Enemy ESP";
-        esp.SetBounds(33, 237, 200, 26);
-        esp.Checked = true;
-        esp.CheckedChanged += (_, _) =>
-            espEnabled = esp.Checked;
+        LabelSetting("Aim FOV", 32, 320);
+        Number(fov, 30, 400, 150, 175, 315);
+        LabelSetting("Smoothing", 32, 360);
+        Number(smoothing, 1, 20, 6, 175, 355);
+        LabelSetting("Distance", 32, 400);
+        Number(distance, 50, 1500, 650, 175, 395);
 
-        teams.Text = "Team check";
-        teams.SetBounds(33, 269, 200, 26);
-        teams.Checked = true;
-        teams.CheckedChanged += (_, _) =>
-            teamCheck = teams.Checked;
+        log.SetBounds(30, 445, 510, 50); log.Multiline = true; log.ReadOnly = true; log.BackColor = Color.FromArgb(8,10,14); log.ForeColor = Color.LightGray;
+        log.Text = "F1 Aim  |  F2 ESP  |  F3 Teams  |  END disables both\r\nTest on an alternate account.";
 
-        AddLabel("Aim FOV", 33, 313);
-        ConfigureNumber(
-            fov, 30, 400, 150, 170, 307);
-
-        fov.ValueChanged += (_, _) =>
-            fovValue = (int)fov.Value;
-
-        AddLabel("Smoothing", 33, 355);
-        ConfigureNumber(
-            smoothing, 1, 20, 6, 170, 349);
-
-        smoothing.ValueChanged += (_, _) =>
-            smoothingValue = (int)smoothing.Value;
-
-        AddLabel("Max distance", 33, 397);
-        ConfigureNumber(
-            distance, 50, 1500, 650, 170, 391);
-
-        distance.ValueChanged += (_, _) =>
-            distanceValue = (int)distance.Value;
-
-        help.Text =
-            "F1 Aim    F2 ESP    F3 Teams    END Panic off\n" +
-            "The menu does not need to stay focused.\n" +
-            "Test on an alternate account. Nothing is ban-proof.";
-
-        help.ForeColor = Color.Silver;
-        help.SetBounds(320, 305, 225, 100);
-
-        log.Multiline = true;
-        log.ReadOnly = true;
-        log.BorderStyle = BorderStyle.None;
-        log.BackColor = Color.FromArgb(10, 12, 17);
-        log.ForeColor = Color.LightGray;
-        log.SetBounds(31, 443, 508, 92);
-
-        log.Text =
-            "External build: no separate DLL or script needed.\r\n" +
-            "DM1/DM2 means Roblox needs a new offset profile.\r\n";
-
-        Controls.AddRange(new Control[]
-        {
-            title,
-            subtitle,
-            status,
-            action,
-            aim,
-            esp,
-            teams,
-            fov,
-            smoothing,
-            distance,
-            help,
-            log
-        });
-
-        FormClosing += (_, _) => Stop();
+        Controls.AddRange(new Control[] { title, status, action, aim, esp, teams, fov, smoothing, distance, log });
+        FormClosing += (_, _) => { running = false; if (worker != null && worker != Thread.CurrentThread) worker.Join(1500); game?.Dispose(); };
     }
 
-    private void AddLabel(string text, int x, int y)
+    private void LabelSetting(string text, int x, int y)
     {
-        var label = new Label
-        {
-            Text = text,
-            AutoSize = true,
-            ForeColor = Color.Gainsboro
-        };
-
-        label.SetBounds(x, y + 5, 140, 25);
-        Controls.Add(label);
+        var label = new Label { Text = text, AutoSize = true, ForeColor = Color.Gainsboro };
+        label.SetBounds(x, y, 140, 25); Controls.Add(label);
     }
 
-    private static void ConfigureNumber(
-        NumericUpDown box,
-        int minimum,
-        int maximum,
-        int value,
-        int x,
-        int y)
+    private void Number(NumericUpDown number, int min, int max, int value, int x, int y)
     {
-        box.Minimum = minimum;
-        box.Maximum = maximum;
-        box.Value = value;
-        box.BackColor = Color.FromArgb(32, 35, 44);
-        box.ForeColor = Color.White;
-        box.SetBounds(x, y, 105, 28);
+        number.Minimum = min; number.Maximum = max; number.Value = value;
+        number.BackColor = Color.FromArgb(35,38,47); number.ForeColor = Color.White;
+        number.SetBounds(x, y, 110, 28);
     }
 
-    private void Toggle()
-    {
-        if (running)
-            Stop();
-        else
-            Start();
-    }
-
-    private void AddLog(string text)
-    {
-        if (log.TextLength > 5000)
-            log.Clear();
-
-        log.AppendText(
-            $"[{DateTime.Now:HH:mm:ss}] {text}\r\n");
-    }
-
-    private void Start()
+    private void LoadCheat()
     {
         try
         {
-            Stop();
-
-            roblox = new Roblox();
-            roblox.Attach();
-
-            overlay = new OverlayForm();
-            overlay.Show();
-
+            Unload();
+            game = new RobloxGame();
+            foreach (var error in game.Attach()) log.AppendText(error + "\r\n");
+            overlay = new OverlayForm(); overlay.Show();
             running = true;
             action.Text = "UNLOAD";
-            action.BackColor = Color.FromArgb(145, 64, 70);
-
-            status.Text =
-                "Connected - external overlay active";
-
-            status.ForeColor =
-                Color.FromArgb(112, 255, 166);
-
-            AddLog(
-                "Attached. Join a live round if ESP is empty.");
-
-            worker = new Thread(Worker)
-            {
-                IsBackground = true,
-                Name = "HypershotLiteWorker"
-            };
-
+            status.Text = "Attached. Test ESP in a live match.";
+            worker = new Thread(Worker) { IsBackground = true, Name = "HypershotLite" };
             worker.Start();
         }
-        catch (Exception error)
-        {
-            AddLog(error.Message);
-            status.Text = error.Message;
-            status.ForeColor =
-                Color.FromArgb(255, 190, 105);
-
-            Stop(false);
-        }
+        catch (Exception ex) { status.Text = ex.Message; log.AppendText(ex.Message + "\r\n"); running = false; }
     }
 
-    private void Stop(bool changeStatus = true)
+    private void Unload()
     {
         running = false;
-
-        if (worker != null &&
-            worker != Thread.CurrentThread)
-            worker.Join(1200);
-
+        if (worker != null && worker != Thread.CurrentThread) worker.Join(1500);
         worker = null;
-
-        roblox?.Dispose();
-        roblox = null;
-
-        if (overlay != null && !overlay.IsDisposed)
-        {
-            overlay.Hide();
-            overlay.Close();
-            overlay.Dispose();
-        }
-
-        overlay = null;
-
+        game?.Dispose(); game = null;
+        overlay?.Hide(); overlay?.Close(); overlay = null;
         action.Text = "LOAD";
-        action.BackColor =
-            Color.FromArgb(46, 160, 97);
-
-        if (changeStatus)
-        {
-            status.Text =
-                "Unloaded - Roblox was not modified";
-
-            status.ForeColor = Color.White;
-        }
+        status.Text = "Unloaded.";
     }
 
-    private void RunOnUi(Action callback)
+    private void OnUi(Action work)
     {
-        try
-        {
-            if (!IsDisposed && IsHandleCreated)
-                BeginInvoke(callback);
-        }
-        catch
-        {
-        }
+        try { if (!IsDisposed && IsHandleCreated) BeginInvoke(work); } catch { }
     }
-
-    private void Worker()
-    {
-        int cycles = 0;
-
-        while (running)
-        {
-            try
-            {
-                bool foreground =
-                    Native.IsRobloxForeground(
-                        (uint)roblox.Game.Id);
-
-                bool currentAim = aimEnabled;
-                bool currentEsp = espEnabled;
-
-                if (KeyPressed(0x70, ref f1Down))
-                {
-                    aimEnabled = currentAim = !currentAim;
-
-                    RunOnUi(() =>
-                        aim.Checked = currentAim);
-                }
-
-                if (KeyPressed(0x71, ref f2Down))
-                {
-                    espEnabled = currentEsp = !currentEsp;
-
-                    RunOnUi(() =>
-                        esp.Checked = currentEsp);
-                }
-
-                if (KeyPressed(0x72, ref f3Down))
-                {
-                    teamCheck = !teamCheck;
-
-                    RunOnUi(() =>
-                        teams.Checked = teamCheck);
-                }
-
-                if ((Native.GetAsyncKeyState(0x23) & 1) != 0)
-                {
-                    aimEnabled = espEnabled = false;
-
-                    RunOnUi(() =>
-                    {
-                        aim.Checked = false;
-                        esp.Checked = false;
-                    });
-                }
-
-                if (!foreground)
-                {
-                    var empty = new FrameData();
-
-                    RunOnUi(() =>
-                        overlay?.UpdateFrame(
-                            empty, false, 0));
-
-                    Thread.Sleep(60);
-                    continue;
-                }
-
-                FrameData frame = roblox.ReadFrame(
-                    currentEsp,
-                    teamCheck,
-                    distanceValue,
-                    out Vector2? target);
-
-                int currentFov = fovValue;
-                int currentSmoothing = smoothingValue;
-
-                RunOnUi(() =>
-                {
-                    EnemyBox closest = null;
-                    float best = float.MaxValue;
-
-                    foreach (EnemyBox enemy in frame.Enemies)
-                    {
-                        float dx =
-                            enemy.Bounds.X +
-                            enemy.Bounds.Width / 2 -
-                            frame.Window.Width / 2f;
-
-                        float dy =
-                            enemy.Bounds.Y -
-                            frame.Window.Height / 2f;
-
-                        float d = dx * dx + dy * dy;
-
-                        if (d < best)
-                        {
-                            best = d;
-                            closest = enemy;
-                        }
-
-                        enemy.Target = false;
-                    }
-
-                    if (closest != null)
-                        closest.Target = true;
-
-                    overlay?.UpdateFrame(
-                        frame,
-                        currentAim,
-                        currentFov);
-                });
-
-                if (currentAim &&
-                    target.HasValue &&
-                    (Native.GetAsyncKeyState(0x02) &
-                        0x8000) != 0)
-                {
-                    float dx =
-                        target.Value.X -
-                        frame.Window.Width / 2f;
-
-                    float dy =
-                        target.Value.Y -
-                        frame.Window.Height / 2f;
-
-                    float crosshairDistance =
-                        MathF.Sqrt(dx * dx + dy * dy);
-
-                    if (crosshairDistance <= currentFov)
-                    {
-                        float divisor =
-                            Math.Max(1, currentSmoothing);
-
-                        int moveX = (int)Math.Clamp(
-                            dx * 0.48f / divisor,
-                            -45,
-                            45);
-
-                        int moveY = (int)Math.Clamp(
-                            dy * 0.48f / divisor,
-                            -45,
-                            45);
-
-                        Native.mouse_event(
-                            0x0001,
-                            moveX,
-                            moveY,
-                            0,
-                            UIntPtr.Zero);
-                    }
-                }
-
-                if (++cycles % 100 == 0)
-                {
-                    int count = frame.Enemies.Count;
-                    bool valid = frame.Valid;
-
-                    RunOnUi(() =>
-                    {
-                        status.Text = valid
-                            ? $"Active - {count} ESP targets"
-                            : "Connected - waiting for match/camera data";
-                    });
-                }
-            }
-            catch
-            {
-                Thread.Sleep(100);
-            }
-
-            Thread.Sleep(5);
-        }
-    }
-
-    private static bool KeyPressed(
-        int key,
-        ref bool wasDown)
-    {
-        bool down =
-            (Native.GetAsyncKeyState(key) & 0x8000) != 0;
-
-        bool pressed = down && !wasDown;
-        wasDown = down;
-        return pressed;
-    }
-}
-'@ | Set-Content "src/Program.cs" -Encoding UTF8
-
-@'
-HYPERSHOT LITE - EXTERNAL WINDOWS BUILD
-
-1. Open normal Roblox Player and join a Hypershot round.
-2. Run HypershotLite.exe.
-3. Click LOAD.
-
-CONTROLS
-Hold right mouse: aim assist
-F1: toggle aim assist
-F2: toggle ESP
-F3: toggle team check
-END: turn aim and ESP off
-
-TROUBLESHOOTING
-Access denied: try Run as administrator.
-DM1/DM2: Roblox updated and needs an updated offset profile.
-Empty ESP: enter a live round and focus Roblox.
-Overlay misplaced: try windowed or borderless mode.
-
-This program accesses only normal Windows memory-reading functions.
-It does not install a driver or modify game files.
-
-Nothing can guarantee zero bans. Test on an alternate account.
-'@ | Set-Content "README_APP.txt" -Encoding UTF8
-
-dotnet publish "src/HypershotLite.csproj" `
-    --configuration Release `
-    --runtime win-x64 `
-    --self-contained true `
-    --output "artifacts/publish" `
-    -p:PublishSingleFile=true `
-    -p:IncludeNativeLibrariesForSelfExtract=true
-
-if ($LASTEXITCODE -ne 0)
-{
-    throw "dotnet publish failed"
-}
-
-New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-
-Copy-Item `
-    "artifacts/publish/HypershotLite.exe" `
-    "dist/HypershotLite.exe"
-
-Copy-Item `
-    "README_APP.txt" `
-    "dist/README.txt"
-
-if (Test-Path "dist/HypershotLite.zip")
-{
-    Remove-Item "dist/HypershotLite.zip"
-}
-
-Compress-Archive `
-    -Path "dist/HypershotLite.exe","dist/README.txt" `
-    -DestinationPath "dist/HypershotLite.zip"
-
-Write-Host "Build complete: dist/HypershotLite.zip"
