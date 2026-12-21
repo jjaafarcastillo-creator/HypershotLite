@@ -1,0 +1,27 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "package.ps1"
+      - ".github/workflows/build.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Download repository
+        uses: actions/checkout@v4
+
+      - name: Build application
+        shell: powershell
+        run: ./package.ps1
+
+      - name: Upload finished download
+        uses: actions/upload-artifact@v4
+        with:
+          name: HypershotLite
+          path: dist/HypershotLite.zip
+          if-no-files-found: error
